@@ -13,7 +13,7 @@ jobs:
           MYSQL_ROOT_HOST: "%"
         ports: ["3306:3306"]
         options: >-
-          --health-cmd="mysqladmin ping -h localhost -pteste-local"
+          --health-cmd="mysql --protocol=TCP -h 127.0.0.1 -u root -pteste-local -e 'SELECT 1'"
           --health-interval=5s --health-timeout=5s --health-retries=30
     env:
       MYSQL_PWD: teste-local
