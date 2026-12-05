@@ -29,6 +29,8 @@ const [doador] = await enviar("GET", "/doadores", 200);
 const [a, b] = await enviar("GET", "/itens", 200);
 const doacao = { id_doador: doador.id_doador, data_doacao: "2026-12-04",
   itens: [{ id_item: a.id_item, quantidade: 2 }, { id_item: b.id_item, quantidade: 3 }] };
+const dataInvalida = await enviar("POST", "/doacoes", 400, { ...doacao, data_doacao: "2026-02-30" });
+assert.equal(dataInvalida.erro, "A data informada não existe");
 const registro = await enviar("POST", "/doacoes", 201, doacao);
 const lista = await enviar("GET", "/doacoes", 200);
 assert.equal(lista.find(d => d.id_doacao === registro.id_doacao).itens.length, 2);
