@@ -1,0 +1,112 @@
+name: Passo a passo no Windows
+on:
+  push:
+    branches: [verificacao/guia-windows]
+permissions:
+  contents: read
+jobs:
+  roteiro:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Clonar a versão pública, instalar e preparar o ambiente
+        shell: pwsh
+        run: |
+          git clone https://github.com/MadFantasy/conectadoa.git
+          cd conectadoa
+          git rev-parse HEAD
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item .env.example .env
+          $secret = node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+          (Get-Content .env) -replace '^DB_PASSWORD=.*','DB_PASSWORD=SenhaLocalDeTeste' -replace '^JWT_SECRET=.*',"JWT_SECRET=$secret" | Set-Content -Encoding utf8 .env
+      - name: Preparar MySQL 8.4 no Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $zip="$env:RUNNER_TEMP/mysql.zip"
+          curl.exe --fail --location --retry 2 --max-time 200 "https://cdn.mysql.com/archives/mysql-8.4/mysql-8.4.0-winx64.zip" -o $zip
+          if ($LASTEXITCODE) { throw "Download MySQL" }
+          7z x $zip "-o$env:RUNNER_TEMP/mysql" -y | Out-Null
+          $base=(Get-ChildItem "$env:RUNNER_TEMP/mysql" -Directory | Select-Object -First 1).FullName
+          $bin="$base/bin"
+          $data="$env:RUNNER_TEMP/mysql-teste"
+          & "$bin/mysqld.exe" --no-defaults "--basedir=$base" "--datadir=$data" --initialize-insecure
+          if ($LASTEXITCODE) { throw "Inicialização do MySQL" }
+          Start-Process "$bin/mysqld.exe" -ArgumentList "--no-defaults","--basedir=`"$base`"","--datadir=`"$data`"","--port=3306","--bind-address=127.0.0.1"
+          $pronto=$false
+          for ($i=0;$i -lt 60;$i++) {
+            & "$bin/mysql.exe" --protocol=TCP -h 127.0.0.1 -u root -e "SELECT VERSION()" 2>$null
+            if ($LASTEXITCODE -eq 0) { $pronto=$true; break }
+            Start-Sleep 1
+          }
+          if (!$pronto) { throw "MySQL indisponível" }
+          & "$bin/mysql.exe" -h 127.0.0.1 -u root -e "ALTER USER 'root'@'localhost' IDENTIFIED BY 'SenhaLocalDeTeste'"
+          if ($LASTEXITCODE) { throw "Configuração da conta" }
+          cd conectadoa
+          $env:MYSQL_PWD='SenhaLocalDeTeste'
+          foreach ($script in 'database/schema.sql','database/seed.sql') {
+            & "$bin/mysql.exe" -h 127.0.0.1 -u root -e "source $script"
+            if ($LASTEXITCODE) { throw "Falha em $script" }
+          }
+          & "$bin/mysql.exe" -h 127.0.0.1 -u root conectadoa -e "SHOW TABLES;"
+      - name: Iniciar API e frontend em processos independentes
+        working-directory: conectadoa
+        shell: pwsh
+        run: |
+          foreach ($script in 'api','dev') {
+            Start-Process cmd.exe -ArgumentList '/c',"npm run $script" -RedirectStandardOutput "$env:RUNNER_TEMP/$script.out" -RedirectStandardError "$env:RUNNER_TEMP/$script.err"
+          }
+          for ($i=0;$i -lt 45;$i++) {
+            try {
+              $saude=Invoke-RestMethod http://localhost:3000/api/health
+              $pagina=Invoke-WebRequest http://localhost:5173/status.html
+              if ($saude.banco -eq 'ok' -and $pagina.StatusCode -eq 200) { Write-Output 'Banco conectado e frontend disponível'; return }
+            } catch {}
+            Start-Sleep 1
+          }
+          Get-Content "$env:RUNNER_TEMP/api.err","$env:RUNNER_TEMP/dev.err","$env:RUNNER_TEMP/dev.out"
+          throw 'Serviços não iniciaram'
+      - name: Registrar e recuperar a doação após F5
+        working-directory: conectadoa
+        shell: pwsh
+        run: |
+          python -m pip install playwright
+          python -m playwright install chromium
+          @'
+          from playwright.sync_api import sync_playwright, expect
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto("http://localhost:5173/status.html")
+              expect(page.get_by_role("status")).to_contain_text("Banco conectado")
+              page.goto("http://localhost:5173")
+              page.get_by_label("E-mail").fill("voluntario@exemplo.com")
+              page.get_by_label("Senha").fill("conectadoa123")
+              page.get_by_role("button", name="Entrar").click()
+              nome = "Doador de teste Windows"
+              page.get_by_label("Nome", exact=True).fill(nome)
+              page.get_by_role("button", name="Salvar").click()
+              expect(page.get_by_role("row").filter(has_text=nome)).to_have_count(1)
+              page.get_by_role("button", name="Doações", exact=True).click()
+              page.get_by_label("Doador", exact=True).select_option(label=nome)
+              campos = page.locator(".linha-item select")
+              campos.first.select_option(index=0)
+              page.get_by_role("button", name="+ Item", exact=True).click()
+              campos.last.select_option(index=1)
+              nomes=[c.locator("option:checked").inner_text().rsplit(" (",1)[0] for c in campos.all()]
+              for campo, qtd in zip(page.get_by_label("Quantidade").all(),["7","13"]): campo.fill(qtd)
+              page.get_by_role("button", name="Registrar doação").click()
+              expect(page.get_by_text("Doação registrada", exact=True)).to_be_visible()
+              page.reload()
+              page.get_by_role("button", name="Doações", exact=True).click()
+              linha = page.locator("#lista-doacoes tr").filter(has_text=nome)
+              expect(linha).to_have_count(1)
+              for texto in nomes + ["7 ", "13 "]: expect(linha).to_contain_text(texto)
+              print("Login, cadastro, dois produtos e quantidades confirmados após recarregar.")
+              browser.close()
+          '@ | Set-Content -Encoding utf8 verificar.py
+          python verificar.py
