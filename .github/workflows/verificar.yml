@@ -1,0 +1,70 @@
+name: Verificar ConectaDoa
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  mysql-e-api:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: teste-local
+          MYSQL_ROOT_HOST: "%"
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -pteste-local"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    env:
+      MYSQL_PWD: teste-local
+      DB_HOST: 127.0.0.1
+      DB_USER: root
+      DB_PASSWORD: teste-local
+      DB_NAME: conectadoa
+      JWT_SECRET: chave-exclusiva-do-banco-descartavel-de-teste
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recriar o banco da Atividade 2 duas vezes
+        run: |
+          mysql -h 127.0.0.1 -u root < atividade2/database/schema.sql
+          mysql -h 127.0.0.1 -u root < atividade2/database/schema.sql
+          test "$(mysql -h 127.0.0.1 -u root -Nse 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema="conectadoa"')" = 5
+      - name: Recriar e popular o banco do MVP
+        run: |
+          mysql -h 127.0.0.1 -u root < database/schema.sql
+          mysql -h 127.0.0.1 -u root < database/seed.sql
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Testar a API com o MySQL
+        run: |
+          node server/index.js &
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3000/api/health; then break; fi
+            sleep 1
+          done
+          node scripts/verificar-api.mjs
+      - name: Verificar backup e restauração no banco de teste
+        run: |
+          mysqldump --no-tablespaces -h 127.0.0.1 -u root conectadoa > "$RUNNER_TEMP/backup.sql"
+          mysql -h 127.0.0.1 -u root -e 'CREATE DATABASE restauracao CHARACTER SET utf8mb4'
+          mysql -h 127.0.0.1 -u root restauracao < "$RUNNER_TEMP/backup.sql"
+          test "$(mysql -h 127.0.0.1 -u root -Nse 'SELECT COUNT(*) FROM restauracao.doacao')" -ge 3
+      - name: Testar as telas no computador e no celular
+        run: |
+          python -m venv "$RUNNER_TEMP/teste-telas"
+          source "$RUNNER_TEMP/teste-telas/bin/activate"
+          pip install playwright
+          python -m playwright install --with-deps chromium
+          if ! curl -fsS http://localhost:3000/api/health; then node server/index.js & fi
+          npm run dev -- --host localhost --port 5173 --strictPort &
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:5173 > /dev/null; then break; fi
+            sleep 1
+          done
+          python scripts/verificar-telas.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capturas-do-mvp
+          path: evidencias/*.png
